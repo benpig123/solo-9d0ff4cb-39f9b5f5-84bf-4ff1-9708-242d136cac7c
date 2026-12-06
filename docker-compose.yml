@@ -1,0 +1,9 @@
+services:
+  drill:
+    build: .
+    image: single-step-recompute-drill:latest
+    container_name: single-step-recompute-drill
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+    stop_grace_period: 5s
