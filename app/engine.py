@@ -20,6 +20,7 @@ State machine (all mutations under one lock, in-memory, single-process server):
 
 from __future__ import annotations
 
+import math
 import threading
 import uuid
 from collections import OrderedDict
@@ -57,6 +58,19 @@ class Batch:
 
 
 @dataclass
+class ClipPublication:
+    """One immutable clipped-gradient publication, fixed at first publish."""
+
+    publication_id: int
+    max_norm: float
+    gradient_norm: float
+    scale_factor: float
+    clipped: bool
+    gradient: list[float]
+    gradient_dim: int
+
+
+@dataclass
 class Step:
     step_id: str
     sample_ids: list[str]
@@ -67,6 +81,12 @@ class Step:
     gradient_dim: int | None = None
     next_batch_id: int = 1
     next_event_seq: int = 1
+    clip_publication: ClipPublication | None = None
+    # Every mutation and the clipping computation only hold this step's lock,
+    # so other steps can keep claiming and reporting concurrently.
+    lock: threading.RLock = field(
+        default_factory=threading.RLock, repr=False, compare=False
+    )
 
     # -- helpers ------------------------------------------------------------
     def event(self, kind: str, **fields: Any) -> None:
@@ -123,17 +143,98 @@ class Step:
             "missing_sample_ids": self.all_missing(),
             "complete": self.is_complete(),
             "expected_gradient_dim": self.gradient_dim,
+            "clip": self.clip_view(),
             "capacities": [
                 self.capacity_view(process_id) for process_id in self.capacities
             ],
             "batches": [self.batch_view(batch) for batch in self.batches.values()],
         }
 
+    def clip_view(self) -> dict[str, Any] | None:
+        publication = self.clip_publication
+        if publication is None:
+            return None
+        return {
+            "publication_id": publication.publication_id,
+            "max_norm": publication.max_norm,
+            "gradient_norm": publication.gradient_norm,
+            "scale_factor": publication.scale_factor,
+            "clipped": publication.clipped,
+            "gradient_dim": publication.gradient_dim,
+        }
+
+    def merged_gradient(self) -> list[float]:
+        """Per-sample-equal average over every credited batch (no clipping)."""
+        if not self.credited:
+            raise DrillError(
+                409,
+                "step_incomplete",
+                "尚无已计入样本，暂不给出当步梯度",
+                credited_count=0,
+                sample_count=len(self.sample_ids),
+                missing_sample_ids=self.all_missing(),
+            )
+        totals = [0.0] * len(self.credited[self.sample_ids[0]]["value"])
+        for batch in self.batches.values():
+            if batch.status != "credited":
+                continue
+            weight = len(batch.credited_sample_ids)
+            values = batch.average_gradient or []
+            for index, value in enumerate(values):
+                totals[index] += value * weight
+        size = len(self.sample_ids)
+        return [total / size for total in totals]
+
+    def gradient_view(self) -> dict[str, Any]:
+        if not self.is_complete():
+            raise DrillError(
+                409,
+                "step_incomplete",
+                "样本尚未收齐，暂不给出当步梯度",
+                credited_count=len(self.credited),
+                sample_count=len(self.sample_ids),
+                missing_sample_ids=self.all_missing(),
+            )
+        contributions: list[dict[str, Any]] = []
+        totals = [0.0] * len(self.credited[self.sample_ids[0]]["value"])
+        for batch in self.batches.values():
+            if batch.status != "credited":
+                continue
+            weight = len(batch.credited_sample_ids)
+            values = batch.average_gradient or []
+            contributions.append(
+                {
+                    "batch_id": batch.batch_id,
+                    "process_id": batch.process_id,
+                    "sample_count": weight,
+                    "average_gradient": list(values),
+                }
+            )
+            for index, value in enumerate(values):
+                totals[index] += value * weight
+        size = len(self.sample_ids)
+        merged = [total / size for total in totals]
+        return {
+            "step_id": self.step_id,
+            "sample_count": size,
+            "weighting": "per_sample_equal",
+            "formula": "sum(batch_average * batch_sample_count) / step_sample_count",
+            "average_gradient": merged,
+            "batches": contributions,
+        }
+
 
 class StepStore:
     def __init__(self) -> None:
+        # Guards the step registry and the next id/seq allocators, never a step's
+        # own mutation work: each step has its own lock.
         self._lock = threading.RLock()
         self._steps: dict[str, Step] = {}
+        # Dedicated, never taken while the registry lock is held.  publish_clip
+        # takes it while holding a step lock, so nesting registry<->step would
+        # risk a lock-order inversion.
+        self._publication_lock = threading.Lock()
+        self._next_publication_id = 1
 
     # -- lookup -------------------------------------------------------------
     def _step(self, step_id: str) -> Step:
@@ -141,6 +242,11 @@ class StepStore:
             return self._steps[step_id]
         except KeyError:
             raise DrillError(404, "step_not_found", f"当步 {step_id!r} 不存在") from None
+
+    def _get_step(self, step_id: str) -> Step:
+        """Briefly take the registry lock; callers then take the step's own lock."""
+        with self._lock:
+            return self._step(step_id)
 
     def _batch(self, step: Step, batch_id: int) -> Batch:
         try:
@@ -169,31 +275,38 @@ class StepStore:
 
     def list_steps(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [
-                {
-                    "step_id": step.step_id,
-                    "sample_count": len(step.sample_ids),
-                    "credited_count": len(step.credited),
-                    "complete": step.is_complete(),
-                    "batch_count": len(step.batches),
-                }
-                for step in self._steps.values()
-            ]
+            steps = list(self._steps.values())
+        summaries: list[dict[str, Any]] = []
+        for step in steps:
+            with step.lock:
+                summaries.append(
+                    {
+                        "step_id": step.step_id,
+                        "sample_count": len(step.sample_ids),
+                        "credited_count": len(step.credited),
+                        "complete": step.is_complete(),
+                        "batch_count": len(step.batches),
+                        "clip_published": step.clip_publication is not None,
+                    }
+                )
+        return summaries
 
     def get_step(self, step_id: str) -> dict[str, Any]:
-        with self._lock:
-            return self._step(step_id).view()
+        step = self._get_step(step_id)
+        with step.lock:
+            return step.view()
 
     def get_events(self, step_id: str) -> list[dict[str, Any]]:
-        with self._lock:
-            return list(self._step(step_id).events)
+        step = self._get_step(step_id)
+        with step.lock:
+            return list(step.events)
 
     # -- capacity -----------------------------------------------------------
     def register_capacity(
         self, step_id: str, process_id: str, max_samples: int
     ) -> dict[str, Any]:
-        with self._lock:
-            step = self._step(step_id)
+        step = self._get_step(step_id)
+        with step.lock:
             step.capacities[process_id] = max_samples
             step.event(
                 "capacity_registered",
@@ -206,7 +319,8 @@ class StepStore:
     def claim_batch(
         self, step_id: str, batch_id: int, process_id: str, sample_ids: list[str]
     ) -> dict[str, Any]:
-        with self._lock:
+        step = self._get_step(step_id)
+        with step.lock:
             step = self._step(step_id)
             self._assert_batch_id_free(step, batch_id)
             self._assert_known_samples(step, sample_ids)
@@ -243,8 +357,8 @@ class StepStore:
         count: int | None,
         new_batch_id: int | None,
     ) -> dict[str, Any]:
-        with self._lock:
-            step = self._step(step_id)
+        step = self._get_step(step_id)
+        with step.lock:
             source = self._batch(step, source_batch_id)
             if process_id not in step.capacities:
                 raise DrillError(
@@ -315,8 +429,8 @@ class StepStore:
         process_id: str,
         average_gradient: list[float],
     ) -> dict[str, Any]:
-        with self._lock:
-            step = self._step(step_id)
+        step = self._get_step(step_id)
+        with step.lock:
             batch = self._batch(step, batch_id)
             if batch.process_id != process_id:
                 raise DrillError(
@@ -418,44 +532,158 @@ class StepStore:
 
     # -- result -------------------------------------------------------------
     def gradient(self, step_id: str) -> dict[str, Any]:
-        with self._lock:
-            step = self._step(step_id)
+        step = self._get_step(step_id)
+        with step.lock:
+            return step.gradient_view()
+
+    # -- clipping ------------------------------------------------------------
+    def publish_clip(
+        self, step_id: str, max_norm: float
+    ) -> dict[str, Any]:
+        """Clip the step's merged gradient and publish it for shard readers.
+
+        The first successful publication fixes the effective bound for this
+        step.  A repeat with the same bound returns that same publication (even
+        the originally reported norm / scale), while a different bound conflicts.
+        The merged gradient is snapshotted before the L2 norm is taken, so no
+        other step's claiming or reporting waits on this computation.
+        """
+        if not math.isfinite(max_norm) or max_norm <= 0.0:
+            raise DrillError(
+                422,
+                "invalid_max_norm",
+                "裁剪上限必须是有限正数",
+                requested_max_norm=max_norm,
+            )
+        step = self._get_step(step_id)
+        with step.lock:
             if not step.is_complete():
                 raise DrillError(
                     409,
                     "step_incomplete",
-                    "样本尚未收齐，暂不给出当步梯度",
+                    "样本尚未收齐，不能发布裁剪梯度",
                     credited_count=len(step.credited),
                     sample_count=len(step.sample_ids),
                     missing_sample_ids=step.all_missing(),
                 )
-            contributions: list[dict[str, Any]] = []
-            totals = [0.0] * len(step.credited[step.sample_ids[0]]["value"])
-            for batch in step.batches.values():
-                if batch.status != "credited":
-                    continue
-                weight = len(batch.credited_sample_ids)
-                values = batch.average_gradient or []
-                contributions.append(
-                    {
-                        "batch_id": batch.batch_id,
-                        "process_id": batch.process_id,
-                        "sample_count": weight,
-                        "average_gradient": list(values),
-                    }
+            existing = step.clip_publication
+            if existing is not None:
+                if existing.max_norm != max_norm:
+                    raise DrillError(
+                        409,
+                        "clip_conflict",
+                        f"当步已按上限 {existing.max_norm} 发布裁剪梯度，"
+                        f"不能改用 {max_norm}",
+                        published_max_norm=existing.max_norm,
+                        requested_max_norm=max_norm,
+                        publication_id=existing.publication_id,
+                    )
+                return self._publication_view(existing, reused=True)
+
+            merged = step.merged_gradient()
+            dim = len(merged)
+            if dim == 0:
+                raise DrillError(422, "empty_gradient", "当步梯度为空向量，无法裁剪")
+            if any(not math.isfinite(value) for value in merged):
+                raise DrillError(
+                    422,
+                    "non_finite_gradient",
+                    "当步梯度含非有限值，不能发布裁剪梯度",
                 )
-                for index, value in enumerate(values):
-                    totals[index] += value * weight
-            size = len(step.sample_ids)
-            merged = [total / size for total in totals]
+            norm = math.sqrt(math.fsum(value * value for value in merged))
+            if not math.isfinite(norm):
+                raise DrillError(
+                    422,
+                    "non_finite_gradient",
+                    "梯度的 L2 范数溢出为非有限值，不能发布裁剪梯度",
+                )
+            clipped = norm > max_norm
+            scale = max_norm / norm if clipped else 1.0
+            clipped_gradient = [value * scale for value in merged]
+            if any(not math.isfinite(value) for value in clipped_gradient):
+                raise DrillError(
+                    422,
+                    "non_finite_gradient",
+                    "裁剪后的梯度含非有限值，不能发布",
+                )
+            with self._publication_lock:
+                publication_id = self._next_publication_id
+                self._next_publication_id += 1
+            publication = ClipPublication(
+                publication_id=publication_id,
+                max_norm=max_norm,
+                gradient_norm=norm,
+                scale_factor=scale,
+                clipped=clipped,
+                gradient=clipped_gradient,
+                gradient_dim=dim,
+            )
+            step.clip_publication = publication
+            step.event(
+                "clip_published",
+                publication_id=publication_id,
+                max_norm=max_norm,
+                gradient_norm=norm,
+                gradient_dim=dim,
+                clipped=clipped,
+                scale_factor=scale,
+            )
+            return self._publication_view(publication, reused=False)
+
+    def read_shard(
+        self, step_id: str, start: int, end: int
+    ) -> dict[str, Any]:
+        """Read [start, end) of the *published* (clipped) gradient."""
+        step = self._get_step(step_id)
+        with step.lock:
+            publication = step.clip_publication
+            if publication is None:
+                raise DrillError(
+                    409,
+                    "clip_not_published",
+                    "当步尚未发布裁剪梯度，不能读取分片",
+                    requested_start=start,
+                    requested_end=end,
+                )
+            if start < 0 or end > publication.gradient_dim or start >= end:
+                raise DrillError(
+                    422,
+                    "invalid_shard_range",
+                    f"分片区间 [{start}, {end}) 无效；"
+                    f"当步梯度维度为 {publication.gradient_dim}，要求 0 <= start < end "
+                    "<= 维度",
+                    gradient_dim=publication.gradient_dim,
+                    requested_start=start,
+                    requested_end=end,
+                )
             return {
                 "step_id": step.step_id,
-                "sample_count": size,
-                "weighting": "per_sample_equal",
-                "formula": "sum(batch_average * batch_sample_count) / step_sample_count",
-                "average_gradient": merged,
-                "batches": contributions,
+                "publication_id": publication.publication_id,
+                "max_norm": publication.max_norm,
+                "gradient_norm": publication.gradient_norm,
+                "scale_factor": publication.scale_factor,
+                "clipped": publication.clipped,
+                "gradient_dim": publication.gradient_dim,
+                "start": start,
+                "end": end,
+                "length": end - start,
+                "values": list(publication.gradient[start:end]),
             }
+
+    @staticmethod
+    def _publication_view(
+        publication: ClipPublication, *, reused: bool
+    ) -> dict[str, Any]:
+        return {
+            "publication_id": publication.publication_id,
+            "max_norm": publication.max_norm,
+            "gradient_norm": publication.gradient_norm,
+            "scale_factor": publication.scale_factor,
+            "clipped": publication.clipped,
+            "gradient_dim": publication.gradient_dim,
+            "gradient": list(publication.gradient),
+            "reused": reused,
+        }
 
     # -- validation ---------------------------------------------------------
     @staticmethod

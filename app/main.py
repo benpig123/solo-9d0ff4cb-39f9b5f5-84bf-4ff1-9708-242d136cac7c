@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
 from .engine import DrillError, StepStore
@@ -18,9 +18,12 @@ from .schemas import (
     BatchView,
     CapacityRequest,
     CapacityView,
+    ClipPublicationView,
+    ClipPublishRequest,
     HealthView,
     ReportAccepted,
     ReportRequest,
+    ShardView,
     StepCreateRequest,
     StepResult,
     StepSummary,
@@ -48,7 +51,18 @@ DESCRIPTION = """
   批状态变为 `returned`；其中仍未计入的样本可再次被领取。
 - 补算先入账后，即使原批还没回报，原批中仍缺的样本也能重新领取。
 - 当步全部样本收齐后，`GET /steps/{step_id}/gradient` 返回按**样本等权**的梯度：
-  `sum(批内平均 × 批样本数) / 当步样本数`。
+  `sum(批内平均 × 批样本数) / 当步样本数`（此接口始终返回**未裁剪**值）。
+
+### 裁剪梯度发布与分片
+
+- 训练步用 `POST /steps/{step_id}/gradient/clip/publish` 提交步号与有限正数上限
+  `max_norm`；样本未收齐或梯度含非有限值时发布失败。
+- 先按样本等权合并，再对整个向量取 L2 范数；超限时所有分量按同一比例
+  `max_norm / norm` 缩小，未超限原样发布。
+- 各进程用 `GET /steps/{step_id}/gradient/clip/shards?start=&end=` 按**左闭右开**
+  下标区间读取已发布的分片；未发布或区间无效时返回错误。
+- 首次成功发布固定本步上限；同上限重试沿用原发布（`reused=true`），
+  换上限返回 409 `clip_conflict`。
 
 所有状态保存在内存中，供演练使用。
 """
@@ -64,6 +78,38 @@ app = FastAPI(
 @app.exception_handler(DrillError)
 async def drill_error_handler(_: Request, exc: DrillError) -> JSONResponse:
     return JSONResponse(status_code=exc.status, content={"detail": exc.payload()})
+
+
+@app.exception_handler(ValueError)
+async def non_finite_json_handler(_: Request, exc: ValueError) -> JSONResponse:
+    """Reject NaN/Infinity/overflowing JSON instead of failing inside Starlette."""
+    message = str(exc)
+    if "Out of range float values" in message or (
+        isinstance(exc, OverflowError) and "range" in message
+    ):
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": {
+                    "code": "non_finite_value",
+                    "message": "请求含非有限或超出浮点范围的数值，不能参与计算",
+                }
+            },
+        )
+    raise exc
+
+
+@app.exception_handler(OverflowError)
+async def overflow_handler(_: Request, exc: OverflowError) -> JSONResponse:
+    return JSONResponse(
+        status_code=422,
+        content={
+            "detail": {
+                "code": "non_finite_value",
+                "message": "请求含非有限或超出浮点范围的数值，不能作为梯度",
+            }
+        },
+    )
 
 
 @app.get("/health", response_model=HealthView, tags=["运维"])
@@ -171,11 +217,54 @@ def report(
     "/steps/{step_id}/gradient",
     response_model=StepResult,
     tags=["结果"],
-    summary="收齐后给出按样本等权的当步梯度",
+    summary="收齐后给出按样本等权的当步梯度（未裁剪）",
 )
 def gradient(step_id: str) -> dict[str, Any]:
-    """当步样本全部入账后才返回；否则 409 并列出缺失样本。"""
+    """当步样本全部入账后才返回；否则 409 并列出缺失样本。
+
+    这里始终返回**未裁剪**的合并梯度；裁剪结果只通过 `publish` 和
+    `gradient_shard` 单独发布与读取。
+    """
     return store.gradient(step_id)
+
+
+@app.post(
+    "/steps/{step_id}/gradient/clip/publish",
+    response_model=ClipPublicationView,
+    tags=["裁剪"],
+    summary="用整个向量的 L2 范数裁剪并发布（首次发布固定本步上限）",
+)
+def publish_clip(
+    step_id: str, body: ClipPublishRequest
+) -> dict[str, Any]:
+    """训练步发布裁剪后的梯度。
+
+    - 样本必须已收齐，且按样本等权合并后的梯度不得含非有限值，否则失败。
+    - 以**整个向量**的 L2 范数与 `max_norm` 比较；超限时所有分量乘以同一比例
+      `max_norm / norm`，未超限则原样发布。
+    - 首次成功发布固定本步上限；同上限重试沿用原发布（`reused=true`），
+      换上限返回 409 `clip_conflict`。
+    - 成功返回完整裁剪梯度及发布编号，各进程按各自下标区间读取分片。
+    """
+    return store.publish_clip(step_id, body.max_norm)
+
+
+@app.get(
+    "/steps/{step_id}/gradient/clip/shards",
+    response_model=ShardView,
+    tags=["裁剪"],
+    summary="按左闭右开下标区间读取已发布裁剪梯度的分片",
+)
+def read_shard(
+    step_id: str,
+    start: int = Query(description="区间左端（含）。"),
+    end: int = Query(description="区间右端（不含）。"),
+) -> dict[str, Any]:
+    """读取 `[start, end)` 区间内的已发布（已裁剪）梯度分量。
+
+    未发布或区间不满足 `0 <= start < end <= 梯度维度` 时返回错误。
+    """
+    return store.read_shard(step_id, start, end)
 
 
 @app.get(

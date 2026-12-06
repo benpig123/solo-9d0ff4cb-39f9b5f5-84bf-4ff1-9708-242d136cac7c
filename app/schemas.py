@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
@@ -113,6 +115,13 @@ class ReportRequest(BaseModel):
         min_length=1, description="该批样本上的批内平均梯度（向量）。"
     )
 
+    @field_validator("average_gradient")
+    @classmethod
+    def gradient_finite(cls, value: list[float]) -> list[float]:
+        if any(not math.isfinite(item) for item in value):
+            raise ValueError("梯度分量必须是有限数（不含 NaN/Infinity）")
+        return value
+
 
 class BatchView(BaseModel):
     batch_id: int
@@ -143,6 +152,7 @@ class StepView(BaseModel):
     missing_sample_ids: list[str]
     complete: bool
     expected_gradient_dim: int | None
+    clip: "ClipSummary | None"
     capacities: list[CapacityView]
     batches: list[BatchView]
 
@@ -153,6 +163,58 @@ class StepSummary(BaseModel):
     credited_count: int
     complete: bool
     batch_count: int
+    clip_published: bool
+
+
+class ClipPublishRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={"example": {"max_norm": 5.0}}
+    )
+
+    max_norm: float = Field(
+        gt=0,
+        description="裁剪上限（整个梯度向量的 L2 范数上界），必须是有限正数。",
+    )
+
+    @field_validator("max_norm")
+    @classmethod
+    def finite(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("裁剪上限必须是有限正数")
+        return value
+
+
+class ClipSummary(BaseModel):
+    publication_id: int
+    max_norm: float
+    gradient_norm: float = Field(description="裁剪前整个向量的 L2 范数。")
+    scale_factor: float = Field(description="超限时所有分量共用的缩小比例。")
+    clipped: bool
+    gradient_dim: int
+
+
+class ClipPublicationView(ClipSummary):
+    gradient: list[float] = Field(description="发布后（可能已裁剪）的完整梯度。")
+    reused: bool = Field(
+        description="false 表示首次发布；true 表示同上限重试，沿用原发布。"
+    )
+
+
+class ShardView(BaseModel):
+    step_id: str
+    publication_id: int
+    max_norm: float
+    gradient_norm: float = Field(description="裁剪前整个向量的 L2 范数。")
+    scale_factor: float = Field(description="超限时所有分量共用的缩小比例。")
+    clipped: bool
+    gradient_dim: int
+    start: int = Field(description="区间左端，含。")
+    end: int = Field(description="区间右端，不含。")
+    length: int
+    values: list[float]
+
+
+StepView.model_rebuild()
 
 
 class ReportAccepted(BaseModel):

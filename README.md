@@ -27,20 +27,26 @@ docker compose up --build
 | 接单上限 | `capacity` 登记的 `max_samples` 约束该进程所有 `open` 批中未入账样本总数 |
 | 补算数量 | `count` 省略时取 `min(接单剩余量, 源批可领样本数)`，超出则 409 |
 | 当步梯度 | `sum(批内平均 × 该批入账样本数) / 当步样本数`；全部样本入账前返回 409 |
+| 裁剪发布 | 样本收齐且合并梯度全为有限值才可发布；首次发布固定本步 `max_norm` |
+| 裁剪规则 | 整个向量取 L2 范数，超限则**所有分量**乘同一比例 `max_norm / norm` |
+| 重复发布 | 同上限重试沿用原发布（`reused=true`）；换上限 409 `clip_conflict` |
+| 分片读取 | 已发布裁剪梯度的 `[start, end)` 左闭右开区间；未发布或区间无效报错 |
 
 接口一览：
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
 | POST | `/steps` | 登记当步样本编号 |
-| GET | `/steps` | 列出已登记的步 |
-| GET | `/steps/{step_id}` | 样本、批次、接单上限、缺失样本 |
+| GET | `/steps` | 列出已登记的步（含是否已发布裁剪） |
+| GET | `/steps/{step_id}` | 样本、批次、接单上限、缺失样本、裁剪摘要 |
 | POST | `/steps/{step_id}/capacity` | 空闲进程报接单上限 |
 | POST | `/steps/{step_id}/batches/claim` | 登记进程已领批次（显式批号） |
 | POST | `/steps/{step_id}/assist` | 空闲进程从慢批领样本补算，生成新批 |
 | POST | `/steps/{step_id}/batches/{batch_id}/report` | 按批号回报批内平均梯度 |
-| GET | `/steps/{step_id}/gradient` | 收齐后返回样本等权梯度 |
-| GET | `/steps/{step_id}/events` | 事件流水（审计两种回报顺序） |
+| GET | `/steps/{step_id}/gradient` | 收齐后返回样本等权梯度（**未裁剪**） |
+| POST | `/steps/{step_id}/gradient/clip/publish` | 提交步号与有限正数上限，发布裁剪梯度 |
+| GET | `/steps/{step_id}/gradient/clip/shards?start=&end=` | 按左闭右开区间读取已发布分片 |
+| GET | `/steps/{step_id}/events` | 事件流水（审计两种回报顺序与发布） |
 
 ## 本地测试
 
@@ -51,7 +57,11 @@ PYTHONPATH=. python -m pytest -q
 
 `tests/test_drill.py` 覆盖两条回报顺序、整批退回不部分入账、退回后重领、接单上限、重复批号/越界样本、事件流水。
 
+`tests/test_clip.py` 覆盖跨分片裁剪与重组、未超限原样发布、收齐前发布失败、非有限梯度/请求体、同上限重试与换限冲突、非法区间、按步隔离、并发发布竞争，以及发布计算进行中其他步仍可领批/回报。
+
 ## 状态与边界
 
 - 状态保存在单进程内存中；服务重启即清空，适合演练而非生产。
 - 未做鉴权、持久化、多副本共享状态和超时/失联进程的自动回收；接单上限只是声明值，超时后进程如何释放配额需由调用方重新 `capacity` 登记。
+- 分片读取按接口调用返回 `[start, end)` 的 `values`，不是流式传输；`/docs` 中可直接试读。
+- 并发：每步一把锁，发布计算只持当步锁；其他步的领批/回报不等裁剪或分片读取。
